@@ -1037,17 +1037,48 @@ mod tls {
         }
     }
 
+    #[test]
+    fn tls_diagnostics_preserve_causes_without_printing_credentials() {
+        use std::error::Error as _;
+
+        let options =
+            TlsOptions::with_client_auth("localhost", CA_CERT, CLIENT_CERT, CLIENT_KEY).unwrap();
+        let debug = format!("{options:?}");
+        assert!(debug.contains("localhost"));
+        assert!(!debug.contains("connector"));
+        assert!(!debug.contains("PRIVATE KEY"));
+
+        let mismatch = TlsOptions::with_client_auth("localhost", CA_CERT, CLIENT_CERT, SERVER_KEY)
+            .unwrap_err();
+        assert!(!mismatch.is_transient());
+        assert!(matches!(
+            mismatch.source().unwrap().downcast_ref::<tokio_rustls::rustls::Error>(),
+            Some(tokio_rustls::rustls::Error::InconsistentKeys(_))
+        ));
+
+        let malformed = b"-----BEGIN PRIVATE KEY-----secret";
+        let error =
+            TlsOptions::with_client_auth("localhost", CA_CERT, CLIENT_CERT, malformed).unwrap_err();
+        let cause = error.source().unwrap();
+        let diagnostic = format!("{error:?} {error} {cause:?} {cause}");
+        assert!(diagnostic.contains("client key PEM"));
+        assert!(!diagnostic.contains("secret"));
+        assert!(!diagnostic.contains("115, 101, 99, 114, 101, 116"));
+    }
+
     #[tokio::test]
     async fn mutual_tls_requires_a_client_certificate() {
         timeout(LIMIT, async {
             let server = FakeServer::new().await;
-            let tls = acceptor(true);
+            let tls = acceptor_with_versions(true, &[&TLS13]);
             let options = server.options().tls(TlsOptions::new("localhost", CA_CERT).unwrap());
             let (client, handshake) = tokio::join!(Client::with_options(options), async {
                 tls.accept(server.accept_raw().await.stream).await
             });
             assert!(handshake.is_err());
-            assert!(client.is_err());
+            let Err(error) = client else { panic!("missing client certificate accepted") };
+            assert!(matches!(error, Error::Tls { .. }), "{error:?}");
+            assert!(!error.is_transient());
 
             let identity =
                 TlsOptions::with_client_auth("localhost", CA_CERT, CLIENT_CERT, CLIENT_KEY)
@@ -1099,8 +1130,11 @@ mod tls {
                     tls.accept(server.accept_raw().await.stream).await
                 });
                 assert!(handshake.is_err());
-                let Err(Error::Io(error)) = client else { panic!("expected TLS rejection") };
-                assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+                let Err(error @ Error::Tls { .. }) = client else {
+                    panic!("expected TLS rejection")
+                };
+                assert!(!error.is_transient());
+                assert!(std::error::Error::source(&error).is_some());
             }
         })
         .await
@@ -1134,8 +1168,7 @@ mod tls {
                 conn.write_greeting().await;
                 conn
             });
-            let Err(Error::Io(error)) = result else { panic!("expected TLS rejection") };
-            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert!(matches!(result, Err(Error::Tls { .. })));
         })
         .await
         .unwrap();

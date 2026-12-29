@@ -335,6 +335,8 @@ let tls = TlsOptions::with_client_auth("db.internal", &ca, &chain, &key)?;
 
 The connect timeout includes TLS negotiation. Tarantool user credentials
 are configured separately with `ConnectOptions::user` and `password`.
+TLS handshake rejections return `Error::Tls` rather than a transient socket
+error. Inspect `std::error::Error::source` for the underlying cause.
 
 ## Timeouts and keepalive
 
