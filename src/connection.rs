@@ -40,7 +40,7 @@ mod handle;
 pub(crate) use handle::{Handle, PushStream, Subscription};
 
 /// Stop reading commands while this many bytes are buffered for the socket.
-const HIGH_WATER: usize = 1024 * 1024;
+pub(crate) const HIGH_WATER: usize = 1024 * 1024;
 
 /// Extra commands drained from the channel after the first, per select turn.
 const BATCH: usize = 256;
