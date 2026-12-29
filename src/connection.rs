@@ -21,7 +21,8 @@ use futures_core::Stream;
 use futures_sink::Sink;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+#[cfg(not(feature = "tls"))]
+use tokio::net::tcp::{OwnedReadHalf as Reader, OwnedWriteHalf as Writer};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 use tokio_util::codec::{FramedRead, FramedWrite};
@@ -91,11 +92,56 @@ impl Hasher for SyncHasher {
 
 type PendingMap = HashMap<u64, handle::Pending, BuildHasherDefault<SyncHasher>>;
 
+#[cfg(feature = "tls")]
+mod tls {
+    use tokio::io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf};
+    use tokio::net::TcpStream;
+
+    use super::{ConnectOptions, Result};
+
+    pub(super) trait Socket: AsyncRead + AsyncWrite + Send + Unpin {}
+    impl<T: AsyncRead + AsyncWrite + Send + Unpin> Socket for T {}
+
+    pub(super) type Reader = ReadHalf<Box<dyn Socket>>;
+    pub(super) type Writer = WriteHalf<Box<dyn Socket>>;
+
+    pub(super) async fn split(
+        stream: TcpStream,
+        options: &ConnectOptions,
+    ) -> Result<(Reader, Writer)> {
+        let socket: Box<dyn Socket> = if let Some(tls) = &options.tls {
+            Box::new(tls.connector.connect(tls.name.clone(), stream).await?)
+        } else {
+            Box::new(stream)
+        };
+
+        Ok(tokio::io::split(socket))
+    }
+}
+
+#[cfg(feature = "tls")]
+use tls::{Reader, Writer};
+
+async fn open_socket(options: &ConnectOptions) -> Result<(Reader, Writer)> {
+    let stream = TcpStream::connect(options.addr()).await?;
+    stream.set_nodelay(options.nodelay())?;
+
+    #[cfg(feature = "tls")]
+    {
+        tls::split(stream, options).await
+    }
+
+    #[cfg(not(feature = "tls"))]
+    {
+        Ok(stream.into_split())
+    }
+}
+
 /// The two halves of one socket, each behind its own `Framed*` so writes
 /// never have to wait on reads.
 struct Link {
-    reader: FramedRead<OwnedReadHalf, Codec>,
-    writer: FramedWrite<OwnedWriteHalf, Codec>,
+    reader: FramedRead<Reader, Codec>,
+    writer: FramedWrite<Writer, Codec>,
 }
 
 /// `Framed*` is a `Sink`/`Stream`, but the ergonomic `.send()`/`.next()` live
@@ -137,11 +183,10 @@ async fn handshake(options: &ConnectOptions) -> Result<(Link, Negotiated)> {
 const SCRAMBLE_LEN: u32 = 20;
 
 async fn handshake_inner(options: &ConnectOptions) -> Result<(Link, Negotiated)> {
-    let mut stream = TcpStream::connect(options.addr()).await?;
-    stream.set_nodelay(options.nodelay())?;
+    let (mut read, write) = open_socket(options).await?;
 
     let mut greeting = [0u8; 128];
-    stream.read_exact(&mut greeting).await?;
+    read.read_exact(&mut greeting).await?;
     let banner = String::from_utf8_lossy(&greeting[..64]);
     let banner = banner.trim_end_matches(['\0', '\n']);
     let server_version = banner
@@ -151,7 +196,6 @@ async fn handshake_inner(options: &ConnectOptions) -> Result<(Link, Negotiated)>
         .to_owned();
     let salt_line = &greeting[64..128];
 
-    let (read, write) = stream.into_split();
     let mut link = Link {
         reader: FramedRead::new(read, Codec::new(options.max_packet())),
         writer: FramedWrite::new(write, Codec::new(options.max_packet())),

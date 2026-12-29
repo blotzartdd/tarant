@@ -118,6 +118,9 @@ impl Driver {
         let mut backlog = !self.shared.queue().is_empty();
         let mut reset = self.shared.reset.subscribe();
         let generation = self.generation;
+        // TLS can still have ciphertext to flush after FramedWrite empties.
+        // A different select branch can win while poll_flush is pending.
+        let mut flush = false;
         loop {
             if self.shared.slots.is_closed() {
                 return self.drain(link).await;
@@ -128,7 +131,7 @@ impl Driver {
                     enqueue(link, watch_packet(request::WATCH, &key)?)?;
                 }
             }
-            let flush = !link.writer.write_buffer().is_empty();
+            flush |= !link.writer.write_buffer().is_empty();
             if !flush && replay.is_empty() {
                 replay_deadline = None;
             }
@@ -150,7 +153,10 @@ impl Driver {
                     heartbeat = interval.map(|d| Instant::now() + d);
                     if self.receive(link, response)? { return self.drain(link).await; }
                 }
-                result = poll_fn(|cx| Pin::new(&mut link.writer).poll_flush(cx)), if flush => result?,
+                result = poll_fn(|cx| Pin::new(&mut link.writer).poll_flush(cx)), if flush => {
+                    result?;
+                    flush = false;
+                }
                 () = at(heartbeat) => {
                     let delay = interval.expect("heartbeat enabled");
                     if pinged { return Err(Error::Timeout(delay)); }
@@ -331,17 +337,25 @@ impl Driver {
             self.shared.stop();
         }
         timeout(limit, async {
+            // The connected loop may have left a transport flush in progress.
+            let mut flush = true;
             while !self.pending.is_empty() {
+                flush |= !link.writer.write_buffer().is_empty();
                 tokio::select! {
                     packet = poll_fn(|cx| Pin::new(&mut link.reader).poll_next(cx)) => {
                         self.receive(link, packet.ok_or(Error::Closed)??)?;
                     }
-                    result = poll_fn(|cx| Pin::new(&mut link.writer).poll_flush(cx)), if !link.writer.write_buffer().is_empty() => result?,
+                    result = poll_fn(|cx| Pin::new(&mut link.writer).poll_flush(cx)), if flush => {
+                        result?;
+                        flush = false;
+                    }
                     () = self.shared.cancelled.notified() => self.prune(),
                 }
             }
             poll_fn(|cx| Pin::new(&mut link.writer).poll_close(cx)).await
-        }).await.map_err(|_| Error::Timeout(limit))?
+        })
+        .await
+        .map_err(|_| Error::Timeout(limit))?
     }
 
     async fn reconnect(&mut self) -> Option<Link> {
